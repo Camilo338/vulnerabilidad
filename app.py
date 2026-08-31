@@ -5,31 +5,57 @@ import os
 import pickle
 import random
 import re
+import sqlite3
 import subprocess
+import traceback
+
+from flask import Flask, Response, request, redirect
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-USUARIOS = [
-    {"id": 1, "usuario": "admin", "password": "admin123", "rol": "admin"},
-    {"id": 2, "usuario": "camilo", "password": "12345", "rol": "user"},
-]
+app = Flask(__name__)
+
+DB_PATH = "usuarios_demo.db"
 
 
-def execute_query(sql):
-    """Simula un driver de base de datos ejecutando SQL crudo."""
-    logger.info("[DB] Ejecutando: %s", sql)
-    return USUARIOS
+def get_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS usuarios "
+        "(id INTEGER PRIMARY KEY, usuario TEXT, password TEXT, rol TEXT)"
+    )
+    conn.execute("SELECT COUNT(*) FROM usuarios")
+    if conn.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0] == 0:
+        conn.execute(
+            "INSERT INTO usuarios (usuario, password, rol) VALUES (?, ?, ?)",
+            ("admin", "admin123", "admin"),
+        )
+        conn.execute(
+            "INSERT INTO usuarios (usuario, password, rol) VALUES (?, ?, ?)",
+            ("camilo", "12345", "user"),
+        )
+        conn.commit()
+    return conn
 
 
-def login(usuario, password):
+@app.route("/login")
+def login():
+    usuario = request.args.get("usuario", "")
+    password = request.args.get("password", "")
+    conn = get_connection()
     sql = "SELECT * FROM usuarios WHERE usuario = '" + usuario + \
           "' AND password = '" + password + "'"
-    return execute_query(sql)
+    filas = conn.execute(sql).fetchall()
+    registrar_intento_login(usuario, password)
+    return json.dumps([dict(zip(["id", "usuario", "password", "rol"], f)) for f in filas])
 
 
-def render_saludo(nombre):
-    return "<html><body><h1>Hola, " + nombre + "</h1></body></html>"
+@app.route("/saludo")
+def saludo():
+    nombre = request.args.get("nombre", "")
+    html = "<html><body><h1>Hola, " + nombre + "</h1></body></html>"
+    return Response(html, mimetype="text/html")
 
 
 API_KEY = "FAKE-DEMO-API-KEY-1234567890abcdef"
@@ -40,24 +66,55 @@ def conectar_servicio_externo():
     return "Conectando con API_KEY=" + API_KEY
 
 
+@app.route("/registrar", methods=["POST"])
+def registrar():
+    usuario = request.form.get("usuario", "")
+    password = request.form.get("password", "")
+    hash_debil = hashlib.md5(password.encode()).hexdigest()
+    guardar_usuario(usuario, password)
+    return json.dumps({"usuario": usuario, "hash": hash_debil})
+
+
 def hash_password(password):
     return hashlib.md5(password.encode()).hexdigest()
 
 
-def leer_archivo_adjunto(nombre_archivo):
+@app.route("/archivo")
+def archivo():
+    nombre_archivo = request.args.get("nombre", "")
     ruta_base = "/var/app/adjuntos/"
     ruta_completa = ruta_base + nombre_archivo
-    with open(ruta_completa, "r", encoding="utf-8") as f:
-        return f.read()
+    try:
+        with open(ruta_completa, "r", encoding="utf-8") as f:
+            contenido = f.read()
+        return Response(contenido, mimetype="text/plain")
+    except Exception as err:
+        return Response(manejar_error(err), status=500)
 
 
-def hacer_ping(host):
-    resultado = os.popen("ping -c 1 " + host).read()
-    return resultado
+@app.route("/ping")
+def ping():
+    host = request.args.get("host", "localhost")
+    resultado = subprocess.run(
+        "ping -c 1 " + host, shell=True, capture_output=True, text=True
+    )
+    return Response(resultado.stdout, mimetype="text/plain")
+
+
+@app.route("/config", methods=["POST"])
+def config():
+    payload = request.get_data()
+    datos = pickle.loads(payload)
+    return json.dumps({"ok": True, "tipo": str(type(datos))})
 
 
 def deserializar_configuracion(payload_bytes):
     return pickle.loads(payload_bytes)
+
+
+@app.route("/token")
+def token():
+    return json.dumps({"token": generar_token_sesion()})
 
 
 def generar_token_sesion():
@@ -74,20 +131,31 @@ def registrar_intento_login(usuario, password):
 
 
 def guardar_usuario(usuario, password_texto_plano):
-    USUARIOS.append({
-        "id": len(USUARIOS) + 1,
-        "usuario": usuario,
-        "password": password_texto_plano,
-        "rol": "user",
-    })
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO usuarios (usuario, password, rol) VALUES (?, ?, ?)",
+        (usuario, password_texto_plano, "user"),
+    )
+    conn.commit()
 
 
-def eliminar_usuario(id_solicitante, id_a_eliminar):
-    for i, u in enumerate(USUARIOS):
-        if u["id"] == id_a_eliminar:
-            del USUARIOS[i]
-            return True
-    return False
+@app.route("/usuarios/eliminar")
+def eliminar_usuario_endpoint():
+    id_a_eliminar = request.args.get("id", type=int)
+    return json.dumps({"eliminado": eliminar_usuario(id_a_eliminar)})
+
+
+def eliminar_usuario(id_a_eliminar):
+    conn = get_connection()
+    conn.execute("DELETE FROM usuarios WHERE id = ?", (id_a_eliminar,))
+    conn.commit()
+    return True
+
+
+@app.route("/validar-email")
+def validar_email_endpoint():
+    email = request.args.get("email", "")
+    return json.dumps({"valido": validar_email(email)})
 
 
 def validar_email(email):
@@ -96,7 +164,6 @@ def validar_email(email):
 
 
 def manejar_error(err):
-    import traceback
     return json.dumps({
         "error": True,
         "mensaje": str(err),
@@ -104,56 +171,11 @@ def manejar_error(err):
     })
 
 
-def construir_redireccion(url_destino):
-    return {"status": 302, "headers": {"Location": url_destino}}
+@app.route("/ir")
+def redireccionar():
+    url_destino = request.args.get("url", "/")
+    return redirect(url_destino)
 
-
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
-
-        if parsed.path == "/saludo":
-            nombre = params.get("nombre", [""])[0]
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            self.wfile.write(render_saludo(nombre).encode())
-            return
-
-        if parsed.path == "/ping":
-            host = params.get("host", ["localhost"])[0]
-            salida = hacer_ping(host)
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(salida.encode())
-            return
-
-        if parsed.path == "/archivo":
-            nombre = params.get("nombre", [""])[0]
-            try:
-                contenido = leer_archivo_adjunto(nombre)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(contenido.encode())
-            except Exception as err:
-                self.send_response(500)
-                self.end_headers()
-                self.wfile.write(manejar_error(err).encode())
-            return
-
-        self.send_response(404)
-        self.end_headers()
-        self.wfile.write(b"Ruta no encontrada")
-
-
-PUERTO = 8000
 
 if __name__ == "__main__":
-    server = HTTPServer(("localhost", PUERTO), Handler)
-    print(f"Servidor de demostracion escuchando en http://localhost:{PUERTO}")
-    server.serve_forever()
+    app.run(host="localhost", port=8000, debug=False)
